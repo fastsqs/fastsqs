@@ -1,0 +1,38 @@
+name: docs
+
+# Validates the MkDocs build on pushes to main that touch the docs or their
+# inputs. Publication lives in fastsqs/fastsqs.github.io (publish.yml), which
+# builds from this repository and commits the site to its gh-pages branch.
+# After a release, trigger that workflow manually or wait for its daily cron.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'README.md'
+      - 'pyproject.toml'
+      - '.forgejo/workflows/docs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build docs (strict)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history for accurate edit/last-update links
+      # The runner's image is Debian, which setup-python has no builds for;
+      # uv brings its own Python.
+      - uses: astral-sh/setup-uv@v6
+      - name: Install docs dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[docs]"
+      - name: Build site (strict)
+        run: .venv/bin/mkdocs build --strict

@@ -1,0 +1,127 @@
+name: release
+
+# Fires ONLY on a pushed semver tag (vX.Y.Z). Normal commits/pushes/PRs and
+# exploratory tags (v-wip, v1.2-beta, ...) do not trigger it. `git push` alone
+# never pushes tags, so a release cannot piggyback on a code push: you must run
+# `git push origin vX.Y.Z` deliberately.
+#
+# PyPI has no trusted publishing for Forgejo, so the upload uses the secret
+# PYPI_API_TOKEN, a token scoped to the fastsqs project. The release is made
+# on Forgejo; the mirror carries the tag to GitHub.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+jobs:
+  test:
+    name: test (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      # The runner's image is Debian, which setup-python has no builds for;
+      # uv brings its own Python.
+      - uses: astral-sh/setup-uv@v6
+      - name: Install package + dev deps
+        run: |
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install -e . -r requirements-dev.txt
+      - name: Run unit suite
+        run: .venv/bin/pytest  # integration tests auto-skip without Docker
+
+  publish:
+    name: build, publish to PyPI, release
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # full history + tags for the release-notes compare link
+      - uses: astral-sh/setup-uv@v6
+      - name: Build tools
+        run: |
+          uv venv --python 3.12
+          uv pip install build twine
+      - name: Verify tag matches pyproject version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG_VERSION=$(.venv/bin/python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "v$PKG_VERSION" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match pyproject version v$PKG_VERSION, bump pyproject.toml before tagging."
+            exit 1
+          fi
+          echo "version OK: $TAG"
+      - name: Build sdist + wheel and check
+        run: |
+          .venv/bin/python -m build
+          .venv/bin/twine check dist/*
+      # Generated before the upload so a missing CHANGELOG entry fails BEFORE
+      # the irreversible PyPI publish, never after it.
+      - name: Generate release notes from CHANGELOG
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          .venv/bin/python <<'PY'
+          import os, re, pathlib
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          lines = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          start = next((i for i, l in enumerate(lines)
+                        if re.match(rf"^##\s+{re.escape(version)}(?:\s|$|-|\()", l)), None)
+          if start is None:
+              raise SystemExit(f"::error::No CHANGELOG.md section for {version}, add one before tagging.")
+          m = re.search(r"\d{4}-\d{2}-\d{2}", lines[start])
+          date = m.group(0) if m else ""
+          end = next((j for j in range(start + 1, len(lines)) if lines[j].startswith("## ")), len(lines))
+          body = "\n".join(lines[start + 1:end]).strip()
+          header = f"## {tag} ({date})" if date else f"## {tag}"
+          pathlib.Path("notes.md").write_text(f"{header}\n\n{body}\n", encoding="utf-8")
+          PY
+          PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${TAG}^" 2>/dev/null || true)
+          if [ -n "$PREV" ]; then
+            printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+              "$GITHUB_REPOSITORY" "$PREV" "$TAG" >> notes.md
+          fi
+          echo "----- release notes -----"; cat notes.md
+      - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: .venv/bin/twine upload --non-interactive dist/*
+      - name: Create or update the release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          .venv/bin/python <<'PY'
+          # Idempotent: edit if the release already exists (e.g. a re-run), else create.
+          import json, os, pathlib, urllib.error, urllib.request
+          api = f"{os.environ['GITHUB_SERVER_URL']}/api/v1/repos/{os.environ['GITHUB_REPOSITORY']}/releases"
+          headers = {"Authorization": f"token {os.environ['TOKEN']}", "Content-Type": "application/json"}
+          tag = os.environ["TAG"]
+
+          def call(method, url, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.load(resp)
+
+          release = {"tag_name": tag, "name": tag, "body": pathlib.Path("notes.md").read_text(encoding="utf-8")}
+          try:
+              existing = call("GET", f"{api}/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+              existing = None
+          if existing:
+              call("PATCH", f"{api}/{existing['id']}", release)
+              print(f"updated release {tag}")
+          else:
+              call("POST", api, release)
+              print(f"created release {tag}")
+          PY
